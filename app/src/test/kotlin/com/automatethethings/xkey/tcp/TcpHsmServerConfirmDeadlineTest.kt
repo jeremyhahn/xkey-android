@@ -24,12 +24,15 @@ import com.automatethethings.xkey.protocol.RequestHandler
 import com.automatethethings.xkey.settings.InMemorySharedPreferences
 import com.automatethethings.xkey.settings.PairedDeviceRepository
 import com.automatethethings.xkey.transport.DesktopPeer
+import com.automatethethings.xkey.transport.StreamMessageFraming
 import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
 import com.automatethethings.xkey.testing.releaseMocks
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -176,18 +179,52 @@ class TcpHsmServerConfirmDeadlineTest {
     @Test
     fun aSecondPairingConfirmAfterARefusalRaisesNoPromptAndTheConnectionCloses() = runBlocking {
         approve = false
-        val desktop = DesktopPeer(Socket(InetAddress.getLoopbackAddress(), port))
+        val socket = Socket(InetAddress.getLoopbackAddress(), port)
+        val desktop = DesktopPeer(socket)
         desktop.handshake()
         withTimeout(TIMEOUT_MS) { server.state.first { it is TcpHsmState.Connected } }
 
         // Both sent before the first is answered, as a client repeating the prompt would.
-        desktop.send(desktop.noise.encrypt(confirmText(1, desktop.publicKeyHex).toByteArray()))
-        desktop.send(desktop.noise.encrypt(confirmText(2, desktop.publicKeyHex).toByteArray()))
+        // One write: sent as two, the second can reach a connection the refusal has
+        // already closed, and that write is reset.
+        socket.getOutputStream().write(
+            framed(
+                desktop.noise.encrypt(confirmText(1, desktop.publicKeyHex).toByteArray()),
+                desktop.noise.encrypt(confirmText(2, desktop.publicKeyHex).toByteArray()),
+            )
+        )
 
         val first = desktop.readEncrypted()
         assertEquals(1L, first.getLong("id"))
         assertEquals(ErrorCodes.PAIRING_REJECTED, first.getJSONObject("error").getInt("code"))
         desktop.assertClosedByPhone((TIMEOUT_MS).toInt())
+        assertEquals("one prompt per connection", 1, prompts.get())
+        assertTrue(!repo.isDeviceKnown(desktop.publicKeyHex))
+        server.closeAndAwaitListening(desktop)
+    }
+
+    /**
+     * A second pairing.confirm that reaches the phone only after the refusal
+     * closed the connection raises no prompt either.
+     */
+    @Test
+    fun aPairingConfirmSentAfterTheRefusalClosedTheConnectionRaisesNoPrompt() = runBlocking {
+        approve = false
+        val desktop = DesktopPeer(Socket(InetAddress.getLoopbackAddress(), port))
+        desktop.handshake()
+        desktop.send(desktop.noise.encrypt(confirmText(1, desktop.publicKeyHex).toByteArray()))
+        val first = desktop.readEncrypted()
+        assertEquals(ErrorCodes.PAIRING_REJECTED, first.getJSONObject("error").getInt("code"))
+        // The phone has closed its end before the second confirm is written.
+        withTimeout(TIMEOUT_MS) { server.state.first { it is TcpHsmState.Listening } }
+
+        try {
+            desktop.send(desktop.noise.encrypt(confirmText(2, desktop.publicKeyHex).toByteArray()))
+        } catch (e: IOException) {
+            // The phone's end is closed, so the write may be reset: that is the behaviour under test.
+        }
+
+        desktop.assertClosedByPhone(TIMEOUT_MS.toInt())
         assertEquals("one prompt per connection", 1, prompts.get())
         assertTrue(!repo.isDeviceKnown(desktop.publicKeyHex))
         server.closeAndAwaitListening(desktop)
@@ -239,6 +276,11 @@ class TcpHsmServerConfirmDeadlineTest {
         assertTrue(desktop.request("system.ping", id = 2).getJSONObject("result").getBoolean("ok"))
         server.closeAndAwaitListening(desktop)
     }
+
+    /** [messages] framed back to back, for one write. */
+    private fun framed(vararg messages: ByteArray): ByteArray =
+        ByteArrayOutputStream().also { out -> messages.forEach { StreamMessageFraming.writeMessage(out, it) } }
+            .toByteArray()
 
     private fun confirmParams(key: String) = JSONObject().put("publicKeyHex", key).put("deviceName", "desktop")
 
